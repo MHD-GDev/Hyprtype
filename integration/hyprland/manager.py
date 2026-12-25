@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manage Hyprtype's Hyprland push-to-talk integration safely."""
+"""Manage Hyprtype's Hyprland toggle-shortcut integration safely."""
 from __future__ import annotations
 import argparse, json, os, re, shlex, shutil, subprocess, sys
 from pathlib import Path
@@ -89,8 +89,19 @@ def legacy_hyprtype_pair(text, key):
     finish = any('hl.bind("ALT_R"' in line and "hyprtype --finish" in line for line in unmanaged.splitlines())
     return start and finish
 
+def hyprland_key_name(key):
+    """Return the XKB keysym spelling for a modifier-only key."""
+    return {
+        "ALT_L": "Alt_L", "ALT_R": "Alt_R",
+        "CTRL_L": "Control_L", "CTRL_R": "Control_R",
+        "SUPER_L": "Super_L", "SUPER_R": "Super_R",
+        "SHIFT_L": "Shift_L", "SHIFT_R": "Shift_R",
+    }.get(key, key)
+
+
 def managed_hyprtype_pair(shortcut, backend, config_text):
     mods, key = parse_shortcut(shortcut)
+    binding_key = hyprland_key_name(key)
     if backend == "lua":
         source = config_text
         begin, end = LUA_BEGIN, LUA_END
@@ -103,63 +114,67 @@ def managed_hyprtype_pair(shortcut, backend, config_text):
         return False
     block = match.group(1)
     if backend == "lua":
-        expression = json.dumps(" + ".join(mods + [key]) if mods else key)
-        return (any(f"hl.bind({expression}," in line and "--start" in line for line in block.splitlines())
-                and any(f"hl.bind({expression}," in line and "--finish" in line for line in block.splitlines()))
+        expressions = {
+            json.dumps(" + ".join(mods + [binding_key]) if mods else binding_key),
+            json.dumps(" + ".join(mods + [key]) if mods else key),
+        }
+        lines = block.splitlines()
+        toggle = any(any(f"hl.bind({expression}," in line and "--toggle" in line
+                          for line in lines) for expression in expressions)
+        press = any(any(f"hl.bind({expression}," in line and ("--press" in line or "--start" in line)
+                        for line in lines) for expression in expressions)
+        release = any(any(f"hl.bind({expression}," in line and ("--release" in line or "--finish" in line)
+                          for line in lines) for expression in expressions)
+        return toggle or (press and release)
     mod_expr = " ".join(mods)
-    press = f"bind = {mod_expr}, {key}, exec,"
-    release = f"bindr = {mod_expr}, {key}, exec,"
-    return press in block and release in block
+    toggle = f"bind = {mod_expr}, {binding_key}, exec,"
+    press = toggle
+    release = f"bindr = {mod_expr}, {binding_key}, exec,"
+    return (toggle in block and "--toggle" in block) or (press in block and release in block)
 
 def find_conflicts(shortcut, config_text, backend):
     mods, key = parse_shortcut(shortcut)
     shortcut = " + ".join(mods + [key]) if mods else key
-    legacy = (
-        legacy_hyprtype_pair(config_text, key)
-        or managed_hyprtype_pair(shortcut, backend, config_text)
-    )
-    if STATE_FILE.exists():
-        try:
-            saved = json.loads(STATE_FILE.read_text())
-            current_owned = (
-                saved.get("status") == "enabled"
-                and saved.get("shortcut") == shortcut
-            )
-            legacy = legacy or (current_owned and managed_hyprtype_pair(shortcut, backend, config_text))
-        except (OSError, json.JSONDecodeError):
-            pass
-    legacy_release_slots = {False, True} if legacy else set()
+    unmanaged_legacy_pair = legacy_hyprtype_pair(config_text, key)
+    managed_pair = managed_hyprtype_pair(shortcut, backend, config_text)
+    owned_release_slots = {False, True} if unmanaged_legacy_pair else set()
+    if managed_pair:
+        source = config_text if backend == "lua" else (
+            HYPRTYPE_HOME / "hyprland" / "bindings.conf"
+        ).read_text()
+        begin, end = (LUA_BEGIN, LUA_END) if backend == "lua" else (CONF_BEGIN, CONF_END)
+        match = re.search(r"(?ms)^" + re.escape(begin) + r"(.*?)^" + re.escape(end), source)
+        block = match.group(1) if match else ""
+        owned_release_slots.update({False} if "--toggle" in block else {False, True})
     conflicts = []
     for bind in read_binds():
         if str(bind.get("key", "")).upper() != key:
             continue
-        if legacy and bind.get("release", False) in legacy_release_slots:
-            # Migrate exactly one press and one release binding from the known
-            # legacy Hyprtype pair. Any additional binding remains a conflict.
-            legacy_release_slots.remove(bind.get("release", False))
+        if bind.get("release", False) in owned_release_slots:
+            # Ignore only Hyprtype's own existing toggle or legacy pair.
+            # Any additional binding remains a conflict.
+            owned_release_slots.remove(bind.get("release", False))
             continue
         conflicts.append(bind)
     return conflicts
 
 def managed_block(shortcut, executable, backend):
     mods, key = parse_shortcut(shortcut)
-    start = shlex.quote(executable) + " --start"
-    finish = shlex.quote(executable) + " --finish"
+    toggle = shlex.quote(executable) + " --toggle"
+    binding_key = hyprland_key_name(key)
     if backend == "lua":
-        key_expr = json.dumps(" + ".join(mods + [key]) if mods else key)
+        key_expr = json.dumps(" + ".join(mods + [binding_key]) if mods else binding_key)
         return "\n".join([
             LUA_BEGIN,
-            "-- Generated by hyprtype-setup. Change it through hyprtype-setup.",
-            f"hl.bind({key_expr}, hl.dsp.exec_cmd({json.dumps(start)}))",
-            f"hl.bind({key_expr}, hl.dsp.exec_cmd({json.dumps(finish)}), {{ release = true }})",
+            "-- Generated by hyprtype-setup. Press once to start, again to stop.",
+            f"hl.bind({key_expr}, hl.dsp.exec_cmd({json.dumps(toggle)}))",
             LUA_END,
         ])
     mod_expr = " ".join(mods)
     return "\n".join([
         CONF_BEGIN,
-        "# Generated by hyprtype-setup. Change it through hyprtype-setup.",
-        f"bind = {mod_expr}, {key}, exec, {start}",
-        f"bindr = {mod_expr}, {key}, exec, {finish}",
+        "# Generated by hyprtype-setup. Press once to start, again to stop.",
+        f"bind = {mod_expr}, {binding_key}, exec, {toggle}",
         CONF_END,
     ])
 
@@ -266,7 +281,7 @@ def apply(shortcut, auto=False):
         save_state(backend, config, shortcut, "error", result.stderr.strip())
         raise RuntimeError("Hyprland rejected the integration; previous config restored. " + result.stderr.strip())
     save_state(backend, config, shortcut, "enabled")
-    message = f"Push-to-talk configured: {shortcut}. Hold to dictate; release to type."
+    message = f"Shortcut configured: {shortcut}. Press once to start recording, press again to stop, then Enter to send or Escape to discard."
     print(message)
     notify(message)
     return 0
@@ -322,7 +337,7 @@ def interactive():
         current_ui = choices[choice.lower()]
     save_ui(current_ui)
     print(f"Interface selected: {UI_OPTIONS[current_ui]}")
-    print("Now choose a push-to-talk shortcut, such as ALT_R, SUPER + SPACE, or CTRL + ALT + D.")
+    print("Choose a shortcut, such as ALT_R, SUPER + SPACE, or CTRL + ALT + D. Press once to start recording and again to stop.")
     current = DEFAULT_SHORTCUT
     if STATE_FILE.exists():
         try:
@@ -330,7 +345,7 @@ def interactive():
         except Exception:
             pass
     try:
-        value = input(f"Push-to-talk shortcut [{current}]: ").strip() or current
+        value = input(f"Recording shortcut [{current}]: ").strip() or current
         return apply(value)
     except (EOFError, KeyboardInterrupt):
         print("\nSetup cancelled.")
@@ -340,7 +355,7 @@ def interactive():
         return 1
 
 def main():
-    parser = argparse.ArgumentParser(prog="hyprtype-setup", description="Configure Hyprtype push-to-talk for Hyprland.")
+    parser = argparse.ArgumentParser(prog="hyprtype-setup", description="Configure Hyprtype recording toggle for Hyprland.")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--auto", action="store_true", help="First-launch setup using Right Alt if available.")
     group.add_argument("--status", action="store_true", help="Show integration status.")
@@ -348,12 +363,25 @@ def main():
     group.add_argument("--set", metavar="SHORTCUT", help="Set a shortcut, e.g. 'SUPER + SPACE'.")
     group.add_argument("--repair", action="store_true", help="Reapply the currently selected shortcut.")
     group.add_argument("--dependencies", action="store_true", help="Install or repair Whisper.cpp and its model.")
-    group.add_argument("--calibrate-mic", action="store_true", help="Calibrate the current default microphone.")
+    group.add_argument("--mode", choices=("cpu", "vulkan"), metavar="{cpu,vulkan}",
+                       help="Select the speech runtime (CPU or Vulkan GPU).")
+    group.add_argument("--vulkan", action="store_true", help=argparse.SUPPRESS)
+    group.add_argument("--cpu", action="store_true", help=argparse.SUPPRESS)
+    group.add_argument("--calibrate-mic", action="store_true", help="Check the current default microphone.")
     args = parser.parse_args()
     try:
         if args.status: return status()
         if args.remove: return uninstall()
         if args.calibrate_mic: return calibrate_microphone()
+        mode = args.mode or ("cpu" if args.cpu else "vulkan" if args.vulkan else None)
+        if mode == "cpu":
+            from dependencies import select_cpu_runtime
+            select_cpu_runtime()
+            return 0
+        if mode == "vulkan":
+            from dependencies import ensure_vulkan_runtime
+            ensure_vulkan_runtime()
+            return 0
         ensure_dependencies(interactive=sys.stdin.isatty())
         if args.dependencies: return 0
         if args.set: return apply(args.set)

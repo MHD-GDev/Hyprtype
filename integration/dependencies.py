@@ -15,7 +15,34 @@ DATA_HOME = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share
 DATA_DIR = DATA_HOME / "hyprtype"
 WHISPER_DIR = DATA_DIR / "whisper.cpp"
 BUILD_DIR = WHISPER_DIR / "build"
-WHISPER = BUILD_DIR / "bin" / "whisper-cli"
+CPU_WHISPER = BUILD_DIR / "bin" / "whisper-cli"
+VULKAN_WHISPER = DATA_DIR / "whisper-vulkan" / "build" / "bin" / "whisper-cli"
+CPU_ONLY = DATA_DIR / ".use-cpu"
+# The user's explicit runtime choice persists across launches.
+WHISPER = CPU_WHISPER if CPU_ONLY.is_file() else (
+    VULKAN_WHISPER if VULKAN_WHISPER.is_file() else CPU_WHISPER
+)
+
+
+def select_cpu_runtime() -> None:
+    """Persistently select the CPU speech runtime."""
+    global WHISPER
+    if not CPU_WHISPER.is_file():
+        raise RuntimeError("The CPU speech runtime is not installed. Run hyprtype-setup --dependencies first.")
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    CPU_ONLY.touch()
+    WHISPER = CPU_WHISPER
+    print(f"CPU speech runtime selected: {CPU_WHISPER}")
+
+
+def select_vulkan_runtime() -> None:
+    """Persistently select Vulkan after its runtime has been validated."""
+    global WHISPER
+    if not vulkan_runtime_works():
+        raise RuntimeError("The Vulkan runtime is not available or failed validation.")
+    CPU_ONLY.unlink(missing_ok=True)
+    WHISPER = VULKAN_WHISPER
+    print(f"Vulkan GPU speech runtime selected: {VULKAN_WHISPER}")
 MODEL_DIR = DATA_DIR / "models"
 MODEL = MODEL_DIR / "ggml-base.en.bin"
 MODEL_STAMP = MODEL_DIR / ".base.en.verified"
@@ -205,6 +232,85 @@ def runtime_binary_works() -> bool:
         return result.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def vulkan_runtime_works() -> bool:
+    if not VULKAN_WHISPER.is_file():
+        return False
+    env = os.environ.copy()
+    lib_dir = str(VULKAN_WHISPER.parent)
+    env["LD_LIBRARY_PATH"] = lib_dir + (
+        ":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else ""
+    )
+    try:
+        result = subprocess.run(
+            [str(VULKAN_WHISPER), "--help"], env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=10, check=False,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def ensure_vulkan_runtime() -> None:
+    """Build the optional Vulkan-enabled Whisper runtime outside the checkout."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = DATA_DIR / ".setup.lock"
+    with lock_path.open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if vulkan_runtime_works():
+            select_vulkan_runtime()
+            return
+
+        missing = []
+        if not shutil.which("cmake"):
+            missing.append("cmake")
+        if not shutil.which("glslc"):
+            missing.append("shaderc (glslc)")
+        if not shutil.which("spirv-opt"):
+            missing.append("spirv-tools (spirv-opt)")
+        if not Path("/usr/include/vulkan/vulkan.h").is_file():
+            missing.append("Vulkan headers")
+        if not shutil.which("c++"):
+            missing.append("a C++ compiler")
+        if missing:
+            raise RuntimeError(
+                "Vulkan build prerequisites are missing: " + ", ".join(missing)
+                + ". On Arch Linux install them with: sudo pacman -S --needed "
+                "vulkan-headers vulkan-icd-loader shaderc spirv-tools spirv-headers "
+                "cmake base-devel. Also install a Vulkan driver/ICD for your GPU."
+            )
+
+        ensure_source()
+        if not model_is_valid():
+            install_model()
+        build_dir = VULKAN_WHISPER.parents[1]
+        build_dir.mkdir(parents=True, exist_ok=True)
+        print("Configuring the optional Vulkan GPU runtime...")
+        notify("Building the optional Vulkan GPU speech runtime. This may take a few minutes.")
+        configure = subprocess.run(
+            ["cmake", "-S", str(SOURCE_DIR), "-B", str(build_dir),
+             "-DCMAKE_BUILD_TYPE=Release", "-DGGML_VULKAN=ON",
+             "-DWHISPER_BUILD_TESTS=OFF", "-DWHISPER_BUILD_EXAMPLES=ON",
+             "-DWHISPER_BUILD_SERVER=OFF"],
+            check=False,
+        )
+        if configure.returncode:
+            raise RuntimeError(
+                "Vulkan configuration failed. Check that your GPU driver provides a working Vulkan ICD."
+            )
+        jobs = max(1, min(os.cpu_count() or 2, 4))
+        build = subprocess.run(
+            ["cmake", "--build", str(build_dir), "--config", "Release",
+             "--target", "whisper-cli", f"-j{jobs}"],
+            check=False,
+        )
+        if build.returncode or not vulkan_runtime_works():
+            raise RuntimeError("The Vulkan Whisper runtime did not build or pass validation.")
+        select_vulkan_runtime()
+        print(f"Vulkan runtime ready: {VULKAN_WHISPER}")
+        notify("Vulkan GPU speech recognition is ready.")
 
 
 def cleanup_legacy_runtime() -> None:

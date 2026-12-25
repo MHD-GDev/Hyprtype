@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Device-aware microphone calibration and conservative recording normalization."""
+"""Simple microphone availability and recording health check."""
 from __future__ import annotations
 
 import json
@@ -21,6 +21,7 @@ PROFILE_FILE = CONFIG_HOME / "hyprtype" / "microphones.json"
 TARGET_RMS = 0.12
 MAX_GAIN = 4.0
 MIN_GAIN = 0.5
+SIGNAL_THRESHOLD = 0.003
 
 
 def default_source_identity() -> str:
@@ -40,6 +41,7 @@ def default_source_identity() -> str:
 
 
 def load_profiles() -> dict:
+    """Read legacy normalization profiles created by older Hyprtype versions."""
     try:
         data = json.loads(PROFILE_FILE.read_text())
         return data if isinstance(data, dict) else {}
@@ -47,83 +49,39 @@ def load_profiles() -> dict:
         return {}
 
 
-def save_profile(identity: str, profile: dict) -> None:
-    PROFILE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    profiles = load_profiles()
-    profiles[identity] = profile
-    fd, temp_name = tempfile.mkstemp(prefix=".microphones-", suffix=".tmp", dir=PROFILE_FILE.parent)
-    temp = Path(temp_name)
+def source_is_muted() -> bool:
+    """Check mute state without changing any microphone settings."""
+    if shutil.which("wpctl"):
+        command = ["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"]
+    elif shutil.which("pactl"):
+        command = ["pactl", "get-source-mute", "@DEFAULT_SOURCE@"]
+    else:
+        return False
     try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
-            json.dump(profiles, output, indent=2)
-            output.write("\n")
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temp, PROFILE_FILE)
-    finally:
-        temp.unlink(missing_ok=True)
+        result = subprocess.run(command, capture_output=True, text=True, timeout=3, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(re.search(r"\bMUTED\b|\bMute:\s*yes\b", result.stdout, re.IGNORECASE))
 
 
-def clipping_ratio(path: Path, threshold: int = 32760) -> float:
-    """Return the fraction of PCM samples at or very near digital full scale."""
-    with wave.open(str(path), "rb") as wav:
-        if wav.getsampwidth() != 2 or wav.getnchannels() != 1:
-            raise RuntimeError("Calibration recording has an unexpected audio format.")
-        frames = wav.readframes(wav.getnframes())
-    samples = array("h")
-    samples.frombytes(frames)
-    if sys.byteorder != "little":
-        samples.byteswap()
-    if not samples:
-        raise RuntimeError("The microphone recording was empty.")
-    clipped = sum(1 for sample in samples if abs(sample) >= threshold)
-    return clipped / len(samples)
-
-
-def frame_rms_levels(path: Path, frame_ms: int = 20) -> list[float]:
-    """Return short-window RMS levels so pauses do not hide otherwise clear speech."""
-    with wave.open(str(path), "rb") as wav:
-        if wav.getsampwidth() != 2 or wav.getnchannels() != 1:
-            raise RuntimeError("Calibration recording has an unexpected audio format.")
-        rate = wav.getframerate()
-        frames = wav.readframes(wav.getnframes())
-    samples = array("h")
-    samples.frombytes(frames)
-    if sys.byteorder != "little":
-        samples.byteswap()
-    frame_size = max(1, rate * frame_ms // 1000)
-    levels = []
-    for start in range(0, len(samples) - frame_size + 1, frame_size):
-        chunk = samples[start:start + frame_size]
-        rms = math.sqrt(sum(sample * sample for sample in chunk) / frame_size) / 32768.0
-        levels.append(rms)
-    if not levels:
-        raise RuntimeError("The microphone recording was too short or empty.")
-    return levels
-
-
-def percentile(values: list[float], fraction: float) -> float:
-    ordered = sorted(values)
-    index = min(len(ordered) - 1, max(0, math.ceil(fraction * len(ordered)) - 1))
-    return ordered[index]
-
-
-def capture(path: Path, seconds: float, rate: int, channels: int) -> None:
+def capture(path: Path, seconds: float, rate: int = 16000, channels: int = 1) -> None:
+    """Capture a short sample from the current PipeWire default input."""
     command = [
         "pw-record", "--rate", str(rate), "--channels", str(channels),
         "--format", "s16", "--container", "wav", str(path),
     ]
     try:
-        recorder = subprocess.Popen(command, stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        recorder = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
     except FileNotFoundError as exc:
-        raise RuntimeError("pw-record was not found. Install PipeWire.") from exc
+        raise RuntimeError("PipeWire's pw-record utility is not installed.") from exc
     try:
         time.sleep(0.45)
         if recorder.poll() is not None:
             error = recorder.stderr.read().decode(errors="replace").strip() if recorder.stderr else ""
-            raise RuntimeError("Could not start microphone recording. " + error)
+            raise RuntimeError(error or "The audio recorder could not start.")
         time.sleep(seconds)
     finally:
         if recorder.poll() is None:
@@ -134,85 +92,75 @@ def capture(path: Path, seconds: float, rate: int, channels: int) -> None:
             recorder.kill()
             recorder.wait()
     if not path.is_file() or path.stat().st_size < 1000:
-        raise RuntimeError("No microphone audio was captured. Check the default input device.")
+        raise RuntimeError("The microphone did not produce a readable recording.")
+
+
+def recorded_signal_level(path: Path) -> float:
+    """Return whole-recording RMS as a normalized 0..1 signal level."""
+    with wave.open(str(path), "rb") as wav:
+        if wav.getsampwidth() != 2 or wav.getnchannels() != 1:
+            raise RuntimeError("The microphone returned an unsupported audio format.")
+        frames = wav.readframes(wav.getnframes())
+    samples = array("h")
+    samples.frombytes(frames)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    if not samples:
+        raise RuntimeError("The microphone recording was empty.")
+    return math.sqrt(sum(sample * sample for sample in samples) / len(samples)) / 32768.0
 
 
 def calibrate(rate: int = 16000, channels: int = 1) -> int:
+    """Check whether the default microphone is available and captures speech."""
+    print("Microphone check")
     if channels != 1:
-        raise RuntimeError("Microphone calibration currently requires mono recording.")
-    if not shutil.which("wpctl") or not shutil.which("pw-record"):
-        raise RuntimeError("PipeWire and WirePlumber tools (pw-record and wpctl) are required.")
+        print("Status: unavailable — this check requires mono recording.")
+        return 1
+    if not shutil.which("pw-record"):
+        print("Status: unavailable — PipeWire's pw-record utility is missing.")
+        return 1
+
+    try:
+        inspect = subprocess.run(
+            ["wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@"],
+            capture_output=True, text=True, timeout=3, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        print("Status: OFF / UNAVAILABLE — no default microphone is visible to PipeWire.")
+        print("Check the microphone connection and your system audio settings.")
+        return 1
+
     identity = default_source_identity()
     print(f"Microphone: {identity}")
-    print("\nStep 1 of 2: Please remain quiet for 3 seconds.")
-    input("Press Enter when ready...")
-    with tempfile.TemporaryDirectory(prefix="hyprtype-mic-") as directory:
-        quiet_path = Path(directory) / "quiet.wav"
-        voice_path = Path(directory) / "voice.wav"
-        capture(quiet_path, 3.0, rate, channels)
-        quiet_clipping = clipping_ratio(quiet_path)
-        noise_levels = frame_rms_levels(quiet_path)
-        # Use a high percentile of the silence sample to account for intermittent
-        # laptop fan/keyboard noise without letting one transient dominate.
-        noise_rms = percentile(noise_levels, 0.90)
-        print(f"Background noise measured: {20 * math.log10(max(noise_rms, 1e-7)):.1f} dBFS")
-        print("\nStep 2 of 2: Speak naturally for 5 seconds at your usual distance.")
-        input("Press Enter when ready...")
-        capture(voice_path, 5.0, rate, channels)
-        voice_levels = frame_rms_levels(voice_path)
-        voice_clipping = clipping_ratio(voice_path)
-        # Speech often contains pauses. Estimate speaking level from the
-        # louder quarter of short frames instead of averaging all five seconds.
-        louder_frames = sorted(voice_levels)[max(0, int(len(voice_levels) * 0.75)):]
-        voice_rms = percentile(louder_frames, 0.50)
+    if source_is_muted():
+        print("Status: OFF — the microphone is muted.")
+        print("Unmute it in your system audio settings, then run this check again.")
+        return 1
 
-    # A small number of full-scale samples can be natural transients. A
-    # sustained ratio indicates the ADC/input path is saturating; software
-    # normalization cannot recover the waveform once it has clipped.
-    clipping_limit = 0.001
-    if quiet_clipping >= clipping_limit or voice_clipping >= clipping_limit:
-        quiet_pct = quiet_clipping * 100
-        voice_pct = voice_clipping * 100
-        raise RuntimeError(
-            "Microphone input appears to be clipping (digital saturation). "
-            f"Near-full-scale samples: silence {quiet_pct:.2f}%, speech {voice_pct:.2f}%. "
-            "Lower the microphone's hardware/input gain in your system audio settings "
-            "or mixer (for example, alsamixer), then run calibration again. "
-            "Hyprtype has not changed your system volume or saved a calibration profile."
-        )
+    with tempfile.TemporaryDirectory(prefix="hyprtype-mic-check-") as directory:
+        sample = Path(directory) / "microphone-check.wav"
+        print("Speak normally for 3 seconds...")
+        try:
+            capture(sample, 3.0, rate, channels)
+            level = recorded_signal_level(sample)
+        except (OSError, RuntimeError, wave.Error) as exc:
+            print("Status: POSSIBLE HARDWARE / DRIVER PROBLEM")
+            print(f"Recording failed: {exc}")
+            print("Check the microphone connection, PipeWire, and system audio settings.")
+            return 1
 
-    separation = voice_rms / max(noise_rms, 1e-7)
-    if voice_rms < max(noise_rms * 1.8, 0.0005):
-        noise_db = 20 * math.log10(max(noise_rms, 1e-7))
-        voice_db = 20 * math.log10(max(voice_rms, 1e-7))
-        raise RuntimeError(
-            "Could not clearly separate speech from background noise. "
-            f"Measured silence: {noise_db:.1f} dBFS; speech: {voice_db:.1f} dBFS "
-            f"(ratio {separation:.1f}x). Check the selected/default microphone, "
-            "move closer, reduce background noise, and try again."
-        )
-    max_safe_gain = min(MAX_GAIN, TARGET_RMS / max(noise_rms * 3.0, 0.001))
-    profile = {
-        "version": 1,
-        "noise_rms": round(noise_rms, 7),
-        "voice_rms": round(voice_rms, 7),
-        "max_gain": round(max(1.0, max_safe_gain), 3),
-        "sample_rate": rate,
-        "channels": channels,
-        "updated_at": int(time.time()),
-    }
-    save_profile(identity, profile)
-    suggested = min(profile["max_gain"], max(MIN_GAIN, TARGET_RMS / max(voice_rms, 0.001)))
-    print("\nMicrophone calibration saved.")
-    print(f"Voice level: {20 * math.log10(max(voice_rms, 1e-7)):.1f} dBFS")
-    print(f"Maximum safe software gain: {profile['max_gain']:.2f}x")
-    print(f"Estimated correction at calibration distance: {suggested:.2f}x")
-    print(f"Profile: {PROFILE_FILE}")
+    if level < SIGNAL_THRESHOLD:
+        print("Status: NO AUDIO DETECTED")
+        print("The microphone is visible, but no usable sound was captured.")
+        print("Check its mute switch, input selection, connection, and hardware.")
+        return 1
+
+    print("Status: WORKING — microphone audio was detected.")
     return 0
 
 
 def normalize_recording(path: Path) -> None:
-    """Apply bounded per-recording normalization without touching system volume."""
+    """Apply bounded per-recording normalization using an existing legacy profile."""
     identity = default_source_identity()
     profiles = load_profiles()
     profile = profiles.get(identity) or profiles.get("default") or {}

@@ -1,18 +1,26 @@
-# Python cache
+# Python caches and test tooling
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
-# Runtime logs and recordings
+# Runtime logs, recordings, and generated state
 /logs/*
 !/logs/.gitkeep
 
-# Temporary files
+# Temporary and local development files
 *.hyprtype-tmp
-
-# Local snapshots
 /watch_*
+/.superpowers/
+/docs/superpowers/
 
-# Whisper.cpp is vendored source; keep generated builds and model weights local
+# Build and distribution outputs
+/build/
+/dist/
+*.egg-info/
+
+# Whisper.cpp is a pinned submodule; keep its generated builds and model weights local
 /vendor/whisper.cpp/.git/
 /vendor/whisper.cpp/build/
 /vendor/whisper.cpp/models/*.bin
